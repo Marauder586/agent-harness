@@ -1,6 +1,7 @@
 # Long-term agent memory with Hindsight (https://hindsight.vectorize.io).
-# Home-manager aspect: runs the server as a podman user service, lets
-# sandboxes reach it (a `hindsight` network policy), selects the `hindsight`
+# Home-manager aspect: runs the server as a podman user service (or uses a
+# remote one, `url`), lets sandboxes reach it (a `hindsight` network
+# policy), selects the `hindsight`
 # extension in every harness that has one, puts the `hindsight` CLI on the
 # host PATH, and optionally runs the web dashboard (Control Plane) as a
 # second container. Flake aspect: packages the CLI (per-system package
@@ -84,7 +85,21 @@ in {
     # file).
     flakePackages = withSystem pkgs.stdenv.hostPlatform.system ({config, ...}: config.packages);
     cfg = config.programs.agent-harness.hindsight;
+    hl = import ../../lib {inherit lib;};
     llmReady = cfg.llm.provider != null;
+    # A server elsewhere (`url`): nothing runs here, and the llm, image and
+    # tuning options are that server's business.
+    remote = cfg.url != null;
+    runServer = !remote && llmReady;
+    # The API as the sandbox and the host see it.
+    sandboxUrl =
+      if remote
+      then cfg.url
+      else "http://host.openshell.internal:${toString cfg.port}";
+    hostUrl =
+      if remote
+      then cfg.url
+      else "http://127.0.0.1:${toString cfg.port}";
 
     serverEnv =
       {
@@ -142,7 +157,8 @@ in {
       # runs with host networking, so the dashboard's server-side proxy
       # reaches it on loopback. The browser never talks to the API
       # directly - the control plane proxies everything.
-      HINDSIGHT_CP_DATAPLANE_API_URL = "http://127.0.0.1:${toString cfg.port}";
+      # With `url`, the remote server instead.
+      HINDSIGHT_CP_DATAPLANE_API_URL = hostUrl;
       HINDSIGHT_CP_PORT = toString cfg.dashboard.port;
     };
 
@@ -166,7 +182,49 @@ in {
     '';
   in {
     options.programs.agent-harness.hindsight = {
-      enable = lib.mkEnableOption "Hindsight long-term memory, served from this machine";
+      enable = lib.mkEnableOption "Hindsight long-term memory, served from this machine (or from `url`)";
+
+      url = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "http://10.50.0.20:9077";
+        description = ''
+          A Hindsight server running elsewhere, e.g. on another host on the
+          LAN. Sandboxes, host commands and the `hindsight` CLI use it, and
+          no server runs on this machine (`port`, `image`, `llm` and the
+          server tuning options are then unused: configure them on that
+          host). Null runs the server here. Must be reachable from the
+          sandbox: not a loopback or link-local address.
+        '';
+      };
+
+      apiTokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/run/secrets/hindsight-token";
+        description = ''
+          File holding the API token for a server that requires one
+          (HINDSIGHT_API_TOKEN), read at each launch and passed to the
+          sandbox and host commands (secretEnvFiles), where the agent can
+          read it.
+        '';
+      };
+
+      network = lib.mkOption {
+        type = lib.types.nullOr (pkgs.formats.json {}).type;
+        default =
+          if remote
+          then hl.policyFromUrl cfg.url
+          else null;
+        defaultText = lib.literalMD "the host and port of `url` (plus `allowed_ips` for a literal IPv4 address); null without `url`";
+        description = ''
+          The OpenShell network policy entry (`network_policies.hindsight`)
+          that lets sandboxes reach a remote server (`url`). Override it
+          for a server behind a name that resolves to several addresses, or
+          to narrow `binaries`. Unused without `url`: the local server gets
+          its own entry.
+        '';
+      };
 
       harnesses = lib.mkOption {
         type = lib.types.listOf (lib.types.enum supported);
@@ -370,50 +428,70 @@ in {
       {
         assertions = [
           {
-            assertion = config.programs.agent-harness.openshell.engine == "podman";
-            message = "programs.agent-harness.hindsight needs openshell.engine = \"podman\" (rootless podman with pasta), the only setup where sandboxes can reach host.openshell.internal.";
+            assertion = remote || config.programs.agent-harness.openshell.engine == "podman";
+            message = "programs.agent-harness.hindsight needs openshell.engine = \"podman\" (rootless podman with pasta), the only setup where sandboxes can reach host.openshell.internal. A remote server (hindsight.url) works with any engine.";
+          }
+          {
+            assertion = !remote || cfg.network != null;
+            message = "programs.agent-harness.hindsight.url: could not read a host from '${toString cfg.url}'; set hindsight.network to the OpenShell policy entry the sandbox needs.";
+          }
+          {
+            assertion = let
+              u = hl.parseUrl cfg.url;
+            in
+              !remote
+              || u == null
+              || !(lib.toLower u.host == "localhost" || lib.hasPrefix "127." u.host || u.host == "[::1]" || lib.hasPrefix "169.254." u.host);
+            message = "programs.agent-harness.hindsight.url: loopback and link-local addresses are never reachable from the sandbox. Leave url unset to run the server on this machine.";
           }
         ];
         warnings =
-          lib.optional (!llmReady) ''
+          lib.optional (!remote && !llmReady) ''
             programs.agent-harness.hindsight: no LLM is set (programs.agent-harness.llm.default,
             or hindsight.llm.provider), so the Hindsight server is not started and
             agents run without memory.
           ''
-          ++ lib.optional (cfg.dashboard.enable && !llmReady) ''
+          ++ lib.optional (cfg.dashboard.enable && !remote && !llmReady) ''
             programs.agent-harness.hindsight.dashboard.enable is set, but no LLM is
             configured, so the Hindsight server is not running and the dashboard
             service is not created either.
           '';
 
-        # The server on the host, as OpenShell's alias for it. Allowed only
+        # The local server, as OpenShell's alias for the host. Allowed only
         # through OpenShell's trusted-gateway check (rootless podman with
-        # pasta); plain TCP, so no TLS detection.
-        programs.agent-harness.network.policies.hindsight = {
-          endpoints = [
-            {
-              host = "host.openshell.internal";
-              port = cfg.port;
-              tls = "skip";
-            }
-          ];
-          binaries = [{path = "/**";}];
+        # pasta); plain TCP, so no TLS detection. A remote server: its own
+        # host and port (`network`).
+        programs.agent-harness.network.policies.hindsight =
+          if remote
+          then cfg.network
+          else {
+            endpoints = [
+              {
+                host = "host.openshell.internal";
+                port = cfg.port;
+                tls = "skip";
+              }
+            ];
+            binaries = [{path = "/**";}];
+          };
+
+        programs.agent-harness.secretEnvFiles = lib.mkIf (cfg.apiTokenFile != null) {
+          HINDSIGHT_API_TOKEN = cfg.apiTokenFile;
         };
 
-        # The `hindsight` CLI in your own terminal, pointed at the local
-        # server (the CLI reads HINDSIGHT_API_URL with the highest
+        # The `hindsight` CLI in your own terminal, pointed at the server (the CLI reads HINDSIGHT_API_URL with the highest
         # priority, so a value of your own in home.sessionVariables or a
         # shell export still wins, e.g. for a Hindsight Cloud bank).
         home.packages = [flakePackages.hindsight-cli];
-        home.sessionVariables.HINDSIGHT_API_URL = "http://127.0.0.1:${toString cfg.port}";
+        home.sessionVariables.HINDSIGHT_API_URL = hostUrl;
 
         programs.agent-harness.harnesses = lib.genAttrs cfg.harnesses (h: {
           extensions = ["hindsight"];
-          host.environment.HINDSIGHT_API_URL = "http://127.0.0.1:${toString cfg.port}";
+          host.environment.HINDSIGHT_API_URL = hostUrl;
           environment =
             {
               HINDSIGHT_SERVER_MODE = "self-hosted";
-              HINDSIGHT_API_URL = "http://host.openshell.internal:${toString cfg.port}";
+              HINDSIGHT_API_URL = sandboxUrl;
               # Pinned by Nix; the runtime must not re-stage itself from npm.
               HINDSIGHT_AUTO_UPDATE = "false";
               HINDSIGHT_PAGE_TRIGGER_TYPE = cfg.mentalModels.trigger;
@@ -425,7 +503,7 @@ in {
         });
       }
 
-      (lib.mkIf llmReady {
+      (lib.mkIf runServer {
         systemd.user.services.agent-hindsight = {
           Unit = {
             Description = "Hindsight memory server for sandboxed coding agents";
@@ -448,11 +526,12 @@ in {
         };
       })
 
-      (lib.mkIf (llmReady && cfg.dashboard.enable) {
+      # With `url`, the dashboard runs here against the remote server.
+      (lib.mkIf (cfg.dashboard.enable && (remote || llmReady)) {
         systemd.user.services.agent-hindsight-dashboard = {
           Unit = {
-            Description = "Hindsight Control Plane (web dashboard) for the local Hindsight server";
-            After = ["agent-hindsight.service" "network-online.target"];
+            Description = "Hindsight Control Plane (web dashboard) for the Hindsight server";
+            After = lib.optional runServer "agent-hindsight.service" ++ ["network-online.target"];
           };
           Service = {
             Environment = ["PATH=/run/wrappers/bin:/run/current-system/sw/bin:${config.home.profileDirectory}/bin:/usr/bin:/bin"];

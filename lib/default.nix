@@ -1,6 +1,49 @@
 # Plain helpers shared by the flake-parts modules. Not a module itself (lives
 # outside modules/, so import-tree never picks it up).
 {lib}: rec {
+  # http(s)://<host>[:port][/...] -> { host; port; ipv4 }, or null when
+  # the URL has another shape. ipv4 is the host when it is a literal
+  # IPv4 address, else null.
+  parseUrl = url: let
+    m = builtins.match "(https?)://(\\[[^]]+]|[^/:?#]+)(:([0-9]+))?([/?#].*)?" url;
+    host = builtins.elemAt m 1;
+  in
+    if m == null
+    then null
+    else {
+      inherit host;
+      port =
+        if builtins.elemAt m 3 != null
+        then lib.toInt (builtins.elemAt m 3)
+        else if builtins.elemAt m 0 == "https"
+        then 443
+        else 80;
+      ipv4 =
+        if builtins.match "[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+" host != null
+        then host
+        else null;
+    };
+
+  # The OpenShell network policy entry that lets a sandbox reach the
+  # service at `url` (an LLM provider's baseUrl, a remote Hindsight): its
+  # host and port. A literal IPv4 host also gets an `allowed_ips` entry for
+  # exactly that address, which OpenShell needs for literal-IP endpoints on
+  # private ranges. No `protocol`, so traffic is passed through
+  # uninspected, as an API client expects. Null when `url` has no
+  # readable host.
+  policyFromUrl = url: let
+    u = parseUrl url;
+  in
+    if u == null
+    then null
+    else {
+      endpoints = [
+        ({inherit (u) host port;}
+          // lib.optionalAttrs (u.ipv4 != null) {allowed_ips = ["${u.ipv4}/32"];})
+      ];
+      binaries = [{path = "/**";}];
+    };
+
   # Call `f` with only the attributes of `args` it names, so a
   # `{pkgs}:` file keeps working when more arguments are offered.
   callWith = f: args: f (builtins.intersectAttrs (lib.functionArgs f) args);

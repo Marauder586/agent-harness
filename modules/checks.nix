@@ -440,6 +440,13 @@ in {
         # Broken configs whose assertions must fail, with a word the
         # failing message must contain. Evaluated only, never built.
         mustFail = {
+          hindsight-url-loopback = {
+            word = "hindsight.url: loopback";
+            cfg.hindsight = {
+              enable = true;
+              url = "http://127.0.0.1:9077";
+            };
+          };
           provider-allow-removed = {
             word = "allow was removed";
             cfg.llm.providers.old = {
@@ -541,6 +548,20 @@ in {
         netPolicies = hm.config.programs.agent-harness.network.policies;
         hostHarnesses = lib.filterAttrs (_: def: def.supportsHost or false) harnesses;
         exeOf = cmd: lib.getExe (lib.findFirst (p: (p.meta.mainProgram or "") == cmd) (throw "no ${cmd} in home.packages") hm.config.home.packages);
+        # hindsight.url: a remote server. No local server (even with an
+        # LLM set), the URL everywhere, a policy entry for its host and
+        # port, the token file as a secret env file, and no podman needed.
+        remoteHs =
+          (hmEval {
+            harnesses.pi.enable = true;
+            hindsight = {
+              enable = true;
+              url = "http://10.0.0.20:9077";
+              apiTokenFile = "/run/secrets/hs";
+              llm.provider = "openai";
+              dashboard.enable = true;
+            };
+          }).config;
         # hindsight off: no CLI in home.packages, no API URL session variable.
         noHindsight = hmEval {harnesses.pi.enable = true;};
       in
@@ -615,6 +636,21 @@ in {
         assert hm.config.home.sessionVariables.HINDSIGHT_API_URL == "http://127.0.0.1:9077";
         assert !lib.any (p: (p.meta.mainProgram or "") == "hindsight") noHindsight.config.home.packages;
         assert !(noHindsight.config.home.sessionVariables ? HINDSIGHT_API_URL);
+        assert !(remoteHs.systemd.user.services ? agent-hindsight);
+        assert remoteHs.home.sessionVariables.HINDSIGHT_API_URL == "http://10.0.0.20:9077";
+        assert remoteHs.programs.agent-harness.harnesses.pi.environment.HINDSIGHT_API_URL == "http://10.0.0.20:9077";
+        assert remoteHs.programs.agent-harness.harnesses.pi.host.environment.HINDSIGHT_API_URL == "http://10.0.0.20:9077";
+        assert remoteHs.programs.agent-harness.network.policies.hindsight.endpoints
+        == [
+          {
+            host = "10.0.0.20";
+            port = 9077;
+            allowed_ips = ["10.0.0.20/32"];
+          }
+        ];
+        assert remoteHs.programs.agent-harness.secretEnvFiles.HINDSIGHT_API_TOKEN == "/run/secrets/hs";
+        assert lib.hasInfix "--env 'HINDSIGHT_CP_DATAPLANE_API_URL=http://10.0.0.20:9077'"
+        (builtins.readFile (toString remoteHs.systemd.user.services.agent-hindsight-dashboard.Service.ExecStart));
           pkgs.runCommand "check-home-manager" {} ''
             mkdir $out
             cp ${gwToml} $out/gateway.toml

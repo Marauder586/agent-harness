@@ -16,46 +16,8 @@
 
     keyEnv = name: "AGENT_LLM_${lib.toUpper (lib.replaceStrings ["-" "."] ["_" "_"] name)}_API_KEY";
 
-    # http(s)://<host>[:port][/...] -> { host; port; ipv4 }, or null when
-    # the URL has another shape. ipv4 is the host when it is a literal
-    # IPv4 address, else null.
-    parseUrl = url: let
-      m = builtins.match "(https?)://(\\[[^]]+]|[^/:?#]+)(:([0-9]+))?([/?#].*)?" url;
-      host = builtins.elemAt m 1;
-    in
-      if m == null
-      then null
-      else {
-        inherit host;
-        port =
-          if builtins.elemAt m 3 != null
-          then lib.toInt (builtins.elemAt m 3)
-          else if builtins.elemAt m 0 == "https"
-          then 443
-          else 80;
-        ipv4 =
-          if builtins.match "[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+" host != null
-          then host
-          else null;
-      };
-
-    # The OpenShell network policy entry a provider gets by default: its
-    # baseUrl's host and port. A literal IPv4 host also gets an
-    # `allowed_ips` entry for exactly that address, which OpenShell needs
-    # for literal-IP endpoints on private ranges. No `protocol`, so traffic
-    # is passed through uninspected, as an API client expects.
-    policyFromUrl = url: let
-      u = parseUrl url;
-    in
-      if u == null
-      then null
-      else {
-        endpoints = [
-          ({inherit (u) host port;}
-            // lib.optionalAttrs (u.ipv4 != null) {allowed_ips = ["${u.ipv4}/32"];})
-        ];
-        binaries = [{path = "/**";}];
-      };
+    hl = import ../../lib {inherit lib;};
+    inherit (hl) parseUrl policyFromUrl;
 
     modelModule = {
       options = {
