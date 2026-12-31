@@ -118,6 +118,14 @@ in {
           cp --no-preserve=mode ${d}/*.md "$PI_CODING_AGENT_DIR/agents/"
         '')
         agentsDirs}
+      ${lib.optionalString (agentsDirs != []) ''
+        # Inside the harness's Zellij session (zellij.enable), the shipped
+        # agents open as live panes that close when they finish. Project
+        # agents keep whatever mode they declare.
+        if [ "''${AGENT_HARNESS_MUX:-}" = zellij ] && [ -n "''${ZELLIJ:-}" ]; then
+          sed -i '2,/^---$/s/^mode: background$/mode: interactive\nauto-exit: true/' "$PI_CODING_AGENT_DIR"/agents/*.md
+        fi
+      ''}
       exec ${lib.getExe package} "$@"
     '';
   };

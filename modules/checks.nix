@@ -428,6 +428,7 @@ in {
               skills = skillNames;
               mcpServers = lib.attrNames config.flake.agentMcpServers;
               extensions = lib.attrNames def.extensions;
+              zellij.enable = true;
               command = n;
               host = {
                 enable = def.supportsHost or false;

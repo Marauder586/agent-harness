@@ -192,9 +192,57 @@ in {
           llm = cfg.llm;
         };
 
+      # Zellij (zellij.enable). The first run of a wrapper or launcher
+      # starts a Zellij session whose single pane runs the same script
+      # again. That second run sees $ZELLIJ and goes on to launch the
+      # harness. The arguments travel in a NUL-separated file, because
+      # quoting them into the KDL layout is fragile. Print, help and version
+      # runs, and runs without a terminal, are not wrapped. `zellijExe` is
+      # the binary the session starts with. It must match the `zellij` on
+      # the harness's PATH, because a client and server of different
+      # versions can't talk to each other.
+      zellijConfig = pkgs.writeText "agent-${name}-zellij.kdl" hcfg.zellij.config;
+      zellijWrap = zellijExe:
+        lib.optionalString hcfg.zellij.enable ''
+          export AGENT_HARNESS_MUX=zellij
+          # Zellij's panes, and pi-subagents' child panes, run $SHELL.
+          export SHELL="''${SHELL:-${pkgs.bashInteractive}/bin/bash}"
+          if [ -n "''${ZELLIJ:-}" ] && [ -f "''${AGENT_HARNESS_ARGS:-/nonexistent}" ]; then
+            mapfile -d "" -t agentArgs < "$AGENT_HARNESS_ARGS"
+            rm -f "$AGENT_HARNESS_ARGS"
+            unset AGENT_HARNESS_ARGS
+            set -- "''${agentArgs[@]}"
+          elif [ -z "''${ZELLIJ:-}" ] && [ -t 0 ] && [ -t 1 ]; then
+            wrapMux=1
+            for a in "$@"; do
+              case $a in -p | --print | --mode | --mode=* | -h | --help | --version) wrapMux="" ;; esac
+            done
+            if [ -n "$wrapMux" ]; then
+              zdir=$(mktemp -d "''${TMPDIR:-/tmp}/agent-zellij.XXXXXX")
+              : > "$zdir/args"
+              if [ $# -gt 0 ]; then printf '%s\0' "$@" > "$zdir/args"; fi
+              kdl() { local s=$1; s=''${s//\\/\\\\}; s=''${s//\"/\\\"}; printf '"%s"' "$s"; }
+              cat > "$zdir/layout.kdl" <<EOF
+          layout {
+            pane command=$(kdl "$(readlink -f "$0")") cwd=$(kdl "$PWD") close_on_exit=true focus=true
+            pane size=1 borderless=true {
+              plugin location="compact-bar"
+            }
+          }
+          EOF
+              st=0
+              AGENT_HARNESS_ARGS=$zdir/args ${zellijExe} --config ${zellijConfig} \
+                --session "${name}-$$" --new-session-with-layout "$zdir/layout.kdl" || st=$?
+              rm -rf "$zdir"
+              exit "$st"
+            fi
+          fi
+        '';
+
       launcher = pkgs.writeShellScriptBin "agent-launch" ''
         set -eu
         export HOME=/sandbox
+        ${zellijWrap (lib.getExe hcfg.zellij.package)}
         export AGENT_HARNESS_STATE="$HOME/.${name}"
         # The host dev shell, if the wrapper captured one: it only fills
         # variables the sandbox does not already have, and prepends its PATH.
@@ -230,6 +278,7 @@ in {
         ++ lib.concatMap (s: skillsRegistry.${s}.packages pkgs) hcfg.skills
         ++ lib.concatMap (m: m.packages or []) (lib.attrValues mcp)
         ++ lib.concatMap extensionPackages exts
+        ++ lib.optional hcfg.zellij.enable hcfg.zellij.package
         ++ hcfg.extraPackages;
 
       # Unsandboxed: same launch script, run on the host as the user.
@@ -252,6 +301,10 @@ in {
         '';
       hostWrapper = pkgs.writeShellScriptBin hcfg.host.command ''
         set -eu
+        # Already inside your own Zellij: the harness uses that session.
+        # Otherwise start one with the `zellij` the harness will find on PATH
+        # below (yours first, then the harness's).
+        ${zellijWrap ''"$(PATH="''${PATH:+$PATH:}${hcfg.zellij.package}/bin" command -v zellij)"''}
         # hostBin first, the harness's tools after the user's PATH (see hostBin).
         export PATH="${hostBin}/bin:''${PATH:+$PATH:}${hostEnv}/bin"
         ${exports (hcfg.environment // hcfg.host.environment)}
@@ -726,6 +779,28 @@ in {
           type = lib.types.bool;
           default = false;
           description = "Keep the sandbox after the harness exits (default: delete it, `--no-keep`).";
+        };
+
+        zellij = {
+          enable = lib.mkEnableOption ''
+            running the harness inside a Zellij session, started inside the
+            sandbox (or on the host, for the host command, unless it already
+            runs inside Zellij). Pi's subagents then open as live Zellij
+            panes instead of headless background processes
+          '';
+          package = lib.mkPackageOption pkgs "zellij" {};
+          config = lib.mkOption {
+            type = lib.types.lines;
+            default = ''
+              // Locked: every key goes to the harness; Ctrl+g toggles Zellij's own keys.
+              default_mode "locked"
+              show_startup_tips false
+              show_release_notes false
+              session_serialization false
+              on_force_close "quit"
+            '';
+            description = "The Zellij config.kdl the session starts with (replaces your own ~/.config/zellij for that session).";
+          };
         };
       };
     };

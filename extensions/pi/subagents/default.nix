@@ -7,9 +7,11 @@
 #     PI_CODING_AGENT_DIR, settings.json, skills and extensions). This works
 #     in the sandbox as is.
 #   - `mode: interactive` (upstream's default) opens a pane in herdr, cmux,
-#     tmux, zellij or WezTerm. The sandboxed Pi is not started inside a
-#     multiplexer, so these launches fail with a setup hint. The agents
-#     shipped here are all background agents.
+#     tmux, zellij or WezTerm. Without harnesses.pi.zellij.enable the
+#     sandboxed Pi is not started inside a multiplexer, so these launches
+#     fail with a setup hint. The agents shipped here are background agents.
+#     modules/harnesses/pi.nix rewrites them to interactive (with
+#     auto-exit) when Pi runs inside the harness's own Zellij session.
 #   - Agents are required: the tool refuses ad-hoc children. They are read
 #     from $PI_CODING_AGENT_DIR/agents/ and the project's .pi/agents/. The
 #     definitions in ./agents (passthru.piAgentsDir) are copied into the
